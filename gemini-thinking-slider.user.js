@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 思考等级滑杆
 // @namespace    local.gemini.thinking-slider
-// @version      2.2.2
+// @version      2.2.3
 // @description  从同一个入口选择 Gemini 模型和思考等级。
 // @match        https://gemini.google.com/*
 // @run-at       document-idle
@@ -17,7 +17,8 @@
 (() => {
     'use strict';
 
-    const pickerSelector = 'button[data-test-id="bard-mode-menu-button"], .model-picker-container button:is(.input-area-switch,[aria-haspopup],.mat-mdc-tooltip-trigger,.lm-enabled)';
+    const pickerSelector = 'button[data-test-id="bard-mode-menu-button"]';
+    const legacyPickerSelector = '.model-picker-container button:is(.input-area-switch,[aria-haspopup],.mat-mdc-tooltip-trigger,.lm-enabled)';
     const menuSelector = '.cdk-overlay-pane, .cdk-overlay-popover, .mat-mdc-menu-panel, [role="menu"], [role="listbox"], [popover]:popover-open, gem-menu, .submenu-container, thinking-level-picker, [data-test-id="thinking-level-container"], .embedded-thinking-level-container';
     const optionSelector = '[data-test-id="thinking-level-option"], .thinking-level-option';
     const switchSelector = '[data-test-id="thinking-level-toggle"]';
@@ -79,6 +80,8 @@
     const headerText = /^(?:(?:thinking|reasoning) (?:level|depth|effort)|(?:思考|思维|思維|推理)(?:等级|等級|级别|級別|程度|深度|强度|強度|水平))(?:\s*[:：·]\s*\S+)?$/i;
     const layerSelector = menuSelector + ',.cdk-overlay-backdrop,.submenu-scrim';
     const knownModel = /\b(Hydrogen|Neon|Carbon|Argon|Ultra|Pro|Flash|Auto)\b/i;
+    const modelLabel = /^(?:Gemini\s+)?(?:\d+(?:\.\d+)*\s+)?(?:Hydrogen|Neon|Carbon|Argon|Ultra|Pro|Flash|Auto|自动|自動)$/i;
+    const modelActionTitle = /^(?:(?:use|try|switch to)\s+|(?:使用|试用|試用|切换到|切換到)\s*)/i;
     function create(tag, attrs = {}, text = '') {
         const node = document.createElement(tag);
         for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);
@@ -265,21 +268,33 @@
         levels=levels.filter((r,i,a)=>r.name && a.findIndex(x=>x.name===r.name)===i);
         if (levels.every(r=>ranks.includes(r.name))) levels.sort((a,b)=>ranks.indexOf(a.name)-ranks.indexOf(b.name));
         const header=all(sectionSelector)[0] || rows.find(r=>headerText.test(label(r)));
-        const models=[];
+        const candidates=[];
+        let modelAction=false;
         for (const row of rows) {
             if (row===header || row.closest(optionSelector+','+switchSelector+',.submenu-container') || levels.some(l=>l.action===rowAction(row))) continue;
             const title=compact(label(row));
+            if (modelActionTitle.test(title) && knownModel.test(title)) {modelAction=true;continue;}
             const detailNode=row.querySelector('.sub-label,.sublabel,.subLabel,.subtext,.model-description,.mode-desc,.mode-description');
             const raw=textWithoutIcons(row);
             const detail=textWithoutIcons(detailNode) || (raw.startsWith(title)?compact(raw.slice(title.length)):'');
             const known=(detail || '').match(knownModel) || title.match(knownModel) || raw.match(knownModel);
             const auto=/^(自动|自動|auto)(?:$|\s)/i.test(title);
             const semantic=row.matches('.model-option,[data-test-id*="model-option"],[data-test-id*="mode-option"],[data-test-id*="bard-mode-option"]');
-            if (!title || (!semantic && !known && !auto && !(detailNode && row.matches('gem-menu-item')))) continue;
+            const structured=semantic || (detailNode && (modelLabel.test(detail) || modelLabel.test(title)));
+            const describedItem=detailNode && row.matches('gem-menu-item,[role="option"],[role="menuitemradio"]');
+            if (!title || (!structured && !describedItem && !modelLabel.test(title))) continue;
             const name=auto?(title==='自動'?'自動':title.startsWith('自动')?'自动':'Auto'):(known?.[1] || detail || title);
-            if (!models.some(x=>sameModel(x.name,name))) models.push({name,title,detail,disabled:locked(row),action:rowAction(row)});
+            candidates.push({name,title,detail,disabled:locked(row),action:rowAction(row),structured,menu:row.closest(menuSelector)});
         }
-        return {models,levels,header};
+        // Legacy pickers can consist of plain buttons. A lone name in an
+        // unrelated overlay is insufficient evidence of a model catalogue.
+        const models=[];
+        for (const row of candidates) {
+            if (!row.structured && !candidates.some(other=>other.menu===row.menu && !sameModel(other.name,row.name)) &&
+                !trigger?.getAttribute('aria-controls')?.split(/\s+/).some(id=>id && document.getElementById(id)?.contains(row.action))) continue;
+            if (!models.some(other=>sameModel(other.name,row.name))) models.push(row);
+        }
+        return {models,levels,header,modelAction};
     }
 
     async function until(read, signal, ms=1100) {
@@ -293,7 +308,7 @@
     }
     // Only the adapter touches Gemini's menu. The visible panel, focus and slider
     // continue to exist if Gemini detaches every native row on a selection.
-    async function nativeMenu(signal, kind, visit, wanted='') {
+    async function nativeMenu(signal, kind, visit, wanted='', confirmed=null) {
         signal.throwIfAborted();
         const origin=trigger;
         if (!origin?.isConnected) throw Error('请重新打开模型选择器。');
@@ -331,23 +346,37 @@
                 return true;
             }),node=>set.has(node.closest(menuSelector)));
         }
+        let lastData, readAt=0;
+        const observer=new MutationObserver(()=>{lastData=null;});
+        // Rendered text, checked attributes and replaced portals invalidate the
+        // snapshot. The occasional rescan also catches CSS-only transitions.
+        observer.observe(document.body,{subtree:true,childList:true,attributes:true,characterData:true});
         let collected=[], section=null, clicked=false, sectionTime=0, triedHover=false;
         let signature='', stableSince=0;
         try {
             if (!wasOpen) origin.click();
             const snapshot=await until(()=>{
-                const data=read();
+                const now=performance.now();
+                if(!lastData || now-readAt>=160){lastData=read();readAt=now;}
+                const data=lastData;
                 if (data.models.length) collected=data.models;
+                if (confirmed?.()) return data;
                 const list=kind==='model' ? data.models : data.levels;
                 const row=list.find(r=>r.name===wanted);
-                if (wanted && row?.action.isConnected && !row.disabled && (kind!=='confirm' || row.selected)) {
+                if (wanted && row?.action.isConnected && !row.disabled && (!confirmed || row.selected)) {
                     return {...data,models:collected};
                 }
-                if (!wanted && data.levels.length) {
-                    const key=JSON.stringify(data.levels.map(r=>[r.name,r.disabled,r.selected]));
+                if (!wanted) {
+                    const key=JSON.stringify([data.models.map(r=>r.name),!!data.header,data.levels.map(r=>[r.name,r.disabled,r.selected])]);
                     if(key!==signature){signature=key;stableSince=performance.now();}
-                    const mayBePartial=data.levels.length===1 || (sameModel(cache.model,nativeState().model) && data.levels.length<cache.levels.length);
-                    if(performance.now()-stableSince >= (mayBePartial ? 450 : 60)) return {...data,models:collected};
+                    const stable=now-stableSince;
+                    if (data.levels.length) {
+                        const mayBePartial=data.levels.length===1 || (sameModel(cache.model,nativeState().model) && data.levels.length<cache.levels.length);
+                        if(stable >= (mayBePartial ? 450 : 60)) return {...data,models:collected};
+                    } else if (!data.header && !section && stable>=120) {
+                        if (kind==='read' && data.models.length && !nativeState().level) return data;
+                        if (!data.models.length && data.modelAction) return data;
+                    }
                 }
                 if (data.header && section!==data.header) {
                     section=data.header;
@@ -362,20 +391,42 @@
                     section.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
                 } else if (collected.length && !section && /^(auto|自动|自動)$/i.test(nativeState().model)) return {...data,models:collected};
                 return null;
-            },signal,kind==='confirm' ? 1150 : 1600);
+            },signal,kind==='confirm' ? 260 : kind==='confirm-late' ? 890 : 1600);
             const data=snapshot || {...read(),models:collected};
             signal.throwIfAborted();
-            if (!wanted && !data.levels.length && !data.models.length) throw Error('当前页面的菜单未能读取。');
+            if (!wanted && !data.levels.length && !data.models.length) {
+                if(data.modelAction && cache.models.length) return;
+                throw Error('当前页面的模型菜单未能读取。');
+            }
             return visit(data, action=>{clicked=true; action.click();});
         } finally {
+            observer.disconnect();
             // Let Angular settle the click before deciding whether to dismiss it.
             await sleep(0);
-            const current=layers().filter(canPaint);
-            for(const el of current) {el.setAttribute('data-gts-native-layer','');owned.add(el);}
+            let handoff=false;
+            function maskPickerLayers() {
+                const current=layers().filter(canPaint);
+                // A model click can open a separate native confirmation. Leave
+                // that prompt and its backdrop to the user, including reused panes.
+                if (clicked && kind==='model' && current.some(el=>{
+                    if (!el.matches(menuSelector) || !live(el)) return false;
+                    const menu=inspect([el]);
+                    return menu.modelAction && !menu.models.length && !menu.levels.length && !menu.header;
+                })) handoff=true;
+                for (const el of current) {
+                    if (handoff) {
+                        el.removeAttribute('data-gts-native-layer');retired.delete(el);owned.delete(el);
+                    } else {
+                        el.setAttribute('data-gts-native-layer','');owned.add(el);
+                    }
+                }
+                return current;
+            }
+            const current=maskPickerLayers();
             const expanded=origin.getAttribute('aria-expanded');
             const hasMenu=current.some(el=>el.matches(menuSelector) && el.querySelector(legacySelector));
             const backdrop=current.find(el=>el.matches('.cdk-overlay-backdrop') && !el.classList.contains('cdk-overlay-backdrop-noop'));
-            if(origin.isConnected && (expanded==='true' || (expanded!== 'false' && hasMenu))) {
+            if(!handoff && origin.isConnected && (expanded==='true' || (expanded!== 'false' && hasMenu))) {
                 if(backdrop) backdrop.click();
                 else if(!clicked) origin.click();
                 else {
@@ -389,12 +440,16 @@
             // A leaving CDK portal can outlive the click by several frames.
             // Never release its mask on a guessed animation deadline.
             await sleep(20);
-            for(const el of layers().filter(canPaint)) {el.setAttribute('data-gts-native-layer','');owned.add(el);}
+            maskPickerLayers();
             root.removeAttribute('data-gts-reading');
             for(const el of before) el.removeAttribute('data-gts-preexisting');
             for(const el of owned) retired.add(el);
             releaseClosedLayers();
             nativeBusy=false;
+            if(handoff && intent?.type==='model' && intent.name===wanted) {
+                intent.nativeConfirmation=true;
+                dismiss();
+            }
             if(isOpen() && focus?.isConnected && !shadow.activeElement) focus.focus({preventScroll:true});
         }
     }
@@ -412,8 +467,27 @@
         render();
         return selected;
     }
-    async function refresh(signal) {
-        return nativeMenu(signal,'read',data=>{signal.throwIfAborted();return applySnapshot(data);});
+    const checkedEmptyModels=new Set();
+    let lateLevelTimer=0;
+    async function refresh(signal, kind='read') {
+        return nativeMenu(signal,kind,data=>{
+            signal.throwIfAborted();
+            const selected=applySnapshot(data);
+            const model=cache.model, key=modelKey(model);
+            if (data.levels.length) checkedEmptyModels.delete(key);
+            else if (kind==='late-levels') checkedEmptyModels.add(key);
+            else if (isOpen() && !intent && data.models.length && !data.header && key!=='auto' && !checkedEmptyModels.has(key)) {
+                // Some pickers attach the entire levels section late, even
+                // without a level in the caption. Check once after interaction settles.
+                clearTimeout(lateLevelTimer);
+                lateLevelTimer=setTimeout(()=>{
+                    if(isOpen() && !active && !intent && sameModel(model,nativeState().model)) {
+                        needsRead='late-levels';run();
+                    }
+                },500);
+            }
+            return selected;
+        });
     }
     function matchesContext(change) {
         return route===location.href && (change.type==='model' || sameModel(change.model,nativeState().model));
@@ -455,29 +529,44 @@
         signal.throwIfAborted();
         if (!matchesContext(change)) return;
         if (change.type==='model') {
+            if (change.nativeConfirmation) return;
             const matches=()=>sameModel(nativeState().model,change.name);
-            await until(matches,signal,1200);
-            await refresh(signal);
-            if (!matches()) throw Error('Gemini 未确认这次模型切换，已显示当前选择。');
+            if (!await until(matches,signal,1200)) throw Error('Gemini 未确认这次模型切换，已显示当前选择。');
+            if (!sameModel(cache.model,change.name)) {
+                cache.model=change.name;cache.levels=[];cache.selected='';captionBehind=null;
+                render();
+            }
+            // The model is already confirmed. Fetch its levels as a passive
+            // read, so the next user action can take priority or close the UI.
+            needsRead=isOpen() ? 'read' : null;
             return;
         }
 
         // A changed native caption is a fast acknowledgement. An unchanged
         // caption can lag the checked item, especially on an immediate reopen.
         const captionConfirmed=()=>matchesContext(change) && change.before!==change.name && nativeState().level===change.name;
-        if (await until(captionConfirmed,signal,260)) {
+        await until(()=>captionConfirmed() || intent!==change,signal,260);
+        if (captionConfirmed()) {
             captionBehind=null;cache.selected=change.name;
             return;
         }
-        const selected=await nativeMenu(signal,'confirm',data=>applySnapshot(data),change.name);
-        if (selected===change.name || captionConfirmed()) return;
+        const confirmSelection=data=>{
+            if (!captionConfirmed()) return applySnapshot(data);
+            captionBehind=null;cache.selected=change.name;
+            return change.name;
+        };
+        for (const kind of ['confirm','confirm-late']) {
+            const selected=await nativeMenu(signal,kind,confirmSelection,change.name,captionConfirmed);
+            if (selected===change.name || captionConfirmed()) return;
+            if (!matchesContext(change)) return;
+        }
         // Some menus render a fixed snapshot taken when they opened. Read a
         // fresh one before reporting a failure; never repeat an issued write.
         if (!matchesContext(change)) return;
         const latest=await refresh(signal);
         if (latest!==change.name && !captionConfirmed()) throw Error('Gemini 未确认这次切换，已显示当前选择。');
     }
-    let needsRead=false, passiveRead=false;
+    let needsRead=null, activeChange=null;
     const hasWork=()=>!!trigger && (!!intent || (isOpen() && needsRead));
     async function run() {
         if(active || !hasWork()) return;
@@ -485,11 +574,13 @@
         try{
             while(session===generation && hasWork() && !task.signal.aborted) {
                 const change=intent;
+                activeChange=change;
                 try {
                     if(change) await apply(change,task.signal);
                     else {
-                        needsRead=false;passiveRead=true;
-                        try { await refresh(task.signal); } finally { passiveRead=false; }
+                        const kind=needsRead;
+                        needsRead=null;
+                        await refresh(task.signal,kind);
                     }
                     if(!task.signal.aborted && (!intent || intent===change) && !selectionError) message('',!cache.models.length);
                 } catch(error) {
@@ -503,7 +594,7 @@
                 paint();
             }
         } finally {
-            if(active===task) active=null;
+            if(active===task) {active=null;activeChange=null;}
             if(hasWork()) setTimeout(run,0);
         }
     }
@@ -513,10 +604,12 @@
         if(type==='model' && sameModel(selectedModel(),name)) return;
         if(type==='level' && !intent && confirmedLevel(nativeState())===name) {paint();return;}
         selectionError='';message(); drag=false; preview='';
+        clearTimeout(lateLevelTimer);
         intent={type,name,model:nativeState().model};
-        // A cached panel may be refreshing as the user clicks. Give their
-        // selection priority over the speculative catalogue read.
-        if(passiveRead) active?.abort();
+        // Unsent work can be dropped. A sent level belongs to its original
+        // model; its acknowledgement need not hold up a switch away. Keep two
+        // writes to the same model's levels ordered through acknowledgement.
+        if(active && (!activeChange?.dispatched || (activeChange.type==='level' && type==='model'))) active.abort();
         paint();
         // The browser light-dismisses auto popovers at the end of a trusted
         // pointerup. Opening Gemini's picker inside that same event loses it.
@@ -525,7 +618,8 @@
     }
     function dismiss(restore=false) {
         releasePointer();
-        needsRead=false;drag=false;preview='';
+        clearTimeout(lateLevelTimer);
+        needsRead=null;drag=false;preview='';
         // Dismissing the UI cancels a speculative read, never a user selection.
         if(!intent) active?.abort();
         if(isOpen()) panel.hidePopover();
@@ -538,7 +632,7 @@
         panel.showPopover(); entry.setAttribute('aria-expanded','true');
         render(); message(selectionError || (cache.models.length || cache.levels.length?'':'正在读取模型…'),!!selectionError); position();
         entry.focus({preventScroll:true});
-        needsRead=!intent; setTimeout(run,0);
+        needsRead=intent ? null : 'read'; setTimeout(run,0);
     }
     entry.onclick=()=>isOpen()?dismiss(true):show();
     const rangeIndex=()=>Math.round(Number(rail.value)/1000*Math.max(0,cache.levels.length-1));
@@ -603,11 +697,15 @@
     const titleObserver=new MutationObserver(paint);
     function bind() {
         anchorFrame=0;
-        const next=trigger?.isConnected && live(trigger.parentElement)?trigger:[...document.querySelectorAll(pickerSelector)].find(live);
+        const next=trigger?.isConnected && live(trigger.parentElement) ? trigger :
+            [...document.querySelectorAll(pickerSelector)].find(live) ||
+            [...document.querySelectorAll(legacyPickerSelector)].find(el=>live(el) &&
+                !modelActionTitle.test(el.getAttribute('aria-label') || textWithoutIcons(el)));
         if(next===trigger && route===location.href && host.isConnected)return;
         const previousRoute=route===location.href;
         const outstanding=previousRoute ? intent : null;
         ++generation;active?.abort();intent=null;selectionError='';captionBehind=null;
+        checkedEmptyModels.clear();
         dismiss();titleObserver.disconnect();
         if(trigger) {
             trigger.removeAttribute('data-gts-origin');

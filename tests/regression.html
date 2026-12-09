@@ -8,7 +8,7 @@
  .cdk-overlay-pane { background: white; border: 1px solid #ddd; border-radius: 12px; padding: 12px; width: 265px; }
  gem-menu-item { display:block } pre { white-space:pre-wrap; }
 </style>
-<div class="model-picker-container"><button data-test-id="bard-mode-menu-button" aria-expanded="false"><span class="model">Neon</span> <span class="level">中</span><span class="dropdown-icon">expand_more</span></button></div>
+<div class="model-picker-container"><button class="mat-mdc-tooltip-trigger">使用 Carbon</button><button data-test-id="bard-mode-menu-button" aria-expanded="false"><span class="model">Neon</span> <span class="level">中</span><span class="dropdown-icon">expand_more</span></button></div>
 <pre id="results" aria-live="polite"></pre>
 <script>
 const trigger = document.querySelector('[data-test-id="bard-mode-menu-button"]');
@@ -18,6 +18,8 @@ const originalNames = ['低','中','高'];
 let model='Neon', level='中', accepts=true, variant='list', disabledMiddle=false;
 let opens=0, writes=0, sectionOpens=0, closeLag=0;
 let rowLag=0, titleLag=0, excludedLevel='', omitNextHigh=false;
+let carbonLocked=true, carbonLevels=false, actionOnly=false, carbonActionClicks=0;
+let confirmCarbon=false, headerLag=0;
 const pointerTrace=[];
 function showTitle() {
     trigger.querySelector('.model').textContent=model;
@@ -41,6 +43,11 @@ function openMenu() {
     opens++; trigger.setAttribute('aria-expanded','true');
     const menu=document.createElement('section'); menu.className='cdk-overlay-pane'; document.body.append(menu);
     if(location.search.includes('pointer')) {menu.setAttribute('popover','auto');menu.showPopover();}
+    if (actionOnly) {
+        const action=document.createElement('button');
+        action.textContent='使用 Carbon'; action.onclick=()=>carbonActionClicks++;
+        menu.append(action); return;
+    }
     for (const name of ['Auto','Hydrogen','Neon','Carbon']) {
         const gem=location.search.includes('pointer');
         const modelButton=document.createElement(gem?'gem-menu-item':'button'); modelButton.textContent=name;
@@ -49,13 +56,21 @@ function openMenu() {
             const title=document.createElement('span'),detail=document.createElement('span');
             title.className='label';title.textContent=titles[name];detail.className='sub-label';
             detail.textContent=name==='Auto'?'根据需求调整回答':'4 '+name;
-            modelButton.replaceChildren(title,detail);modelButton.setAttribute('aria-disabled',String(name==='Carbon'));
+            modelButton.replaceChildren(title,detail);modelButton.setAttribute('aria-disabled',String(name==='Carbon' && carbonLocked));
         }
-        modelButton.className='model-option'; modelButton.disabled=name==='Carbon';
-        modelButton.onclick=()=>{model=name; level=name==='Auto'?'':'低'; showTitle(); closeMenu();};
+        modelButton.className='model-option'; modelButton.disabled=name==='Carbon' && carbonLocked;
+        modelButton.onclick=()=>{
+            closeMenu();
+            const commit=()=>{model=name; level=name==='Auto' || (name==='Carbon' && !carbonLevels)?'':'低'; showTitle();};
+            if (name!=='Carbon' || !confirmCarbon) {commit();return;}
+            const prompt=document.createElement('section'), action=document.createElement('button');
+            prompt.className='cdk-overlay-pane';prompt.id='native-confirmation';action.textContent='使用 Carbon';
+            action.onclick=()=>{carbonActionClicks++;commit();prompt.remove();};
+            prompt.append(action);document.body.append(prompt);
+        };
         menu.append(modelButton);
     }
-    if (model==='Auto') return;
+    if (model==='Auto' || (model==='Carbon' && !carbonLevels)) return;
     const skipHigh=omitNextHigh;
     omitNextHigh=false;
     const wrap=document.createElement('div'); menu.append(wrap);
@@ -86,6 +101,7 @@ function openMenu() {
     }
     const button=document.createElement('button'); button.className='thinking-level-header';
     button.setAttribute('aria-expanded','false'); button.textContent='思考级别 '+level; wrap.append(button);
+    if (headerLag) {button.remove();setTimeout(()=>{if(wrap.isConnected)wrap.append(button);},headerLag);}
     button.onclick=()=>{
         sectionOpens++; button.setAttribute('aria-expanded','true');
         const list=document.createElement('div'); list.className='submenu-container'; wrap.append(list);
@@ -230,6 +246,50 @@ async function run(){
     excludedLevel='低';levelButton('低').click();
     await until(()=>ui('.status').textContent.includes('没有列出'));
     assert(writes===mark && !ui('.status').textContent.includes('禁用'),'absent native level is distinct from a disabled one, with no write');
+    carbonLocked=false;disabledMiddle=false;excludedLevel='';
+    expectOpen=false;ui('.entry').click();await show();
+    await until(()=>!control('Carbon').disabled);
+    const started=performance.now(), beforeCarbon=opens;
+    control('Carbon').click();await until(()=>model==='Carbon' && opens>=beforeCarbon+2);
+    await until(()=>ui('.levels').hidden && !document.documentElement.hasAttribute('data-gts-reading'));
+    const elapsed=Math.round(performance.now()-started);
+    const fullCatalog=[...ui('.models').children].map(b=>b.dataset.name).join(',');
+    actionOnly=true;expectOpen=false;ui('.entry').click();ui('.entry').click();expectOpen=true;
+    await until(()=>document.documentElement.hasAttribute('data-gts-reading'));
+    await until(()=>!document.documentElement.hasAttribute('data-gts-reading'));
+    assert([...ui('.models').children].map(b=>b.dataset.name).join(',')===fullCatalog && !!control('Neon') &&
+        !ui('.models').textContent.includes('使用 Carbon') && carbonActionClicks===0,'a Carbon action alone cannot replace the model catalogue');
+    assert(elapsed<700,'unlocked Carbon without levels settles in '+elapsed+' ms');
+    actionOnly=false;
+    control('Neon').click();await until(()=>model==='Neon' && !firstSlider.disabled && levelLabels()==='低中高');await idle();
+    carbonLevels=true;control('Carbon').click();await until(()=>model==='Carbon' && !firstSlider.disabled && levelLabels()==='低中高');
+    levelButton('高').click();await until(()=>level==='高' && caption()==='Carbon · 高');await idle();
+    assert(firstPanel.matches(':popover-open'),'unlocked Carbon with levels remains adjustable');
+    // The first write is already in flight. Coalesce two subsequent choices,
+    // including a return to the still-visible original caption.
+    titleLag=1100;mark=writes;levelButton('中').click();await until(()=>writes===mark+1);
+    const reversal=performance.now();levelButton('低').click();levelButton('高').click();
+    await until(()=>writes===mark+2 && level==='高');await wait(220);
+    assert(level==='高' && writes===mark+2 && performance.now()-reversal<1050,
+        'rapid level reversal is ordered and coalesced even when the old caption lingers');
+    titleLag=0;await idle();
+    // Simulate a slow native level confirmation, then choose a different model.
+    accepts=false;mark=writes;levelButton('中').click();await until(()=>writes===mark+1);
+    const interrupt=performance.now();control('Hydrogen').click();await until(()=>model==='Hydrogen');
+    assert(performance.now()-interrupt<650,'a new model choice preempts a stale level confirmation');
+    accepts=true;await idle();
+    // A genuine native follow-up is owned by Gemini and must remain clickable.
+    confirmCarbon=true;expectOpen=false;
+    control('Carbon').click();await until(()=>document.querySelector('#native-confirmation') && !firstPanel.matches(':popover-open'));
+    const nativeAction=document.querySelector('#native-confirmation button');
+    assert(nativeAction.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
+        getComputedStyle(nativeAction).pointerEvents!=='none' && model==='Hydrogen' && carbonActionClicks===0,
+        'native Carbon confirmation remains visible and awaits user input');
+    nativeAction.click();await until(()=>caption()==='Carbon · 低');
+    confirmCarbon=false;headerLag=340;level='';showTitle();
+    ui('.entry').click();expectOpen=true;
+    await until(()=>levelLabels()==='低中高' && !firstSlider.disabled);
+    assert(carbonActionClicks===1 && !!control('Neon'),'late levels without a caption are discovered after the quick model read');
     expectOpen=false;ui('.entry').click();
     assert(!firstPanel.matches(':popover-open'),'entry can dismiss the panel');
     assert(frames>20 && lostFrames===0 && leakedFrames===0,'all '+frames+' sampled frames retained the panel, with zero visible native-menu frames');
