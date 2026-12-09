@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><title>Gemini 模型菜单回归测试</title>
+<style>
+ body { font: 15px/1.5 system-ui; margin: 30px; color: #242530; background: #fafaff }
+ button { font: inherit; cursor: pointer; }
+ .model-picker-container { margin-top: 12px }
+ .cdk-overlay-pane { background: white; border: 1px solid #ddd; border-radius: 12px; padding: 12px; width: 265px; }
+ gem-menu-item { display:block } pre { white-space:pre-wrap; }
+</style>
+<div class="model-picker-container"><button data-test-id="bard-mode-menu-button" aria-expanded="false"><span class="model">Neon</span> <span class="level">中</span><span class="dropdown-icon">expand_more</span></button></div>
+<pre id="results" aria-live="polite"></pre>
+<script>
+const trigger = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+const results = document.querySelector('#results');
+const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+const originalNames = ['低','中','高'];
+let model='Neon', level='中', accepts=true, variant='list', disabledMiddle=false;
+let opens=0, writes=0, sectionOpens=0, closeLag=0;
+let rowLag=0, titleLag=0, excludedLevel='', omitNextHigh=false;
+const pointerTrace=[];
+function showTitle() {
+    trigger.querySelector('.model').textContent=model;
+    trigger.querySelector('.level').textContent=level;
+}
+function closeMenu() {
+    for (const node of document.querySelectorAll('.cdk-overlay-pane:not([data-exiting])')) {
+        if (closeLag) {node.dataset.exiting='true';node.setAttribute('aria-hidden','true');setTimeout(()=>node.remove(),closeLag);} else node.remove();
+    }
+    trigger.setAttribute('aria-expanded','false');
+}
+function setLevel(name) {
+    writes++; closeMenu();
+    if (accepts) setTimeout(()=>{
+        level=name;
+        if(titleLag) setTimeout(showTitle,titleLag); else showTitle();
+    },180);
+}
+function openMenu() {
+    if (trigger.getAttribute('aria-expanded')==='true') { closeMenu(); return; }
+    opens++; trigger.setAttribute('aria-expanded','true');
+    const menu=document.createElement('section'); menu.className='cdk-overlay-pane'; document.body.append(menu);
+    if(location.search.includes('pointer')) {menu.setAttribute('popover','auto');menu.showPopover();}
+    for (const name of ['Auto','Hydrogen','Neon','Carbon']) {
+        const gem=location.search.includes('pointer');
+        const modelButton=document.createElement(gem?'gem-menu-item':'button'); modelButton.textContent=name;
+        if(gem) {
+            const titles={Auto:'自动',Hydrogen:'日常帮助',Neon:'更深入的分析',Carbon:'代码和复杂工作'};
+            const title=document.createElement('span'),detail=document.createElement('span');
+            title.className='label';title.textContent=titles[name];detail.className='sub-label';
+            detail.textContent=name==='Auto'?'根据需求调整回答':'4 '+name;
+            modelButton.replaceChildren(title,detail);modelButton.setAttribute('aria-disabled',String(name==='Carbon'));
+        }
+        modelButton.className='model-option'; modelButton.disabled=name==='Carbon';
+        modelButton.onclick=()=>{model=name; level=name==='Auto'?'':'低'; showTitle(); closeMenu();};
+        menu.append(modelButton);
+    }
+    if (model==='Auto') return;
+    const skipHigh=omitNextHigh;
+    omitNextHigh=false;
+    const wrap=document.createElement('div'); menu.append(wrap);
+    if (variant==='flyout') {
+        const header=document.createElement('gem-menu-item');
+        const text=document.createElement('span'); text.className='label'; text.textContent='思考等级'; header.append(text);
+        wrap.append(header);
+        header.onmouseenter=()=>{
+            if (document.querySelector('#side-levels')) return;
+            const side=document.createElement('div');
+            side.id='side-levels'; side.className='cdk-overlay-pane'; side.style='position:fixed;left:360px;top:90px';
+            for (const name of originalNames) {
+                const row=document.createElement('gem-menu-item'); const text=document.createElement('span');
+                text.textContent=name; text.className='label'; row.append(text);
+                row.classList.toggle('selected',name===level); row.onclick=()=>setLevel(name); side.append(row);
+            }
+            document.body.append(side);
+        };
+        return;
+    }
+    if (variant==='switch') {
+        wrap.className='embedded-thinking-level-container';
+        const toggle=document.createElement('button');
+        toggle.setAttribute('data-test-id','thinking-level-toggle'); toggle.setAttribute('role','switch');
+        toggle.setAttribute('aria-checked',String(level==='扩展思考')); toggle.textContent='扩展思考';
+        toggle.onclick=()=>setLevel(level==='扩展思考'?'标准':'扩展思考');
+        wrap.append(toggle); return;
+    }
+    const button=document.createElement('button'); button.className='thinking-level-header';
+    button.setAttribute('aria-expanded','false'); button.textContent='思考级别 '+level; wrap.append(button);
+    button.onclick=()=>{
+        sectionOpens++; button.setAttribute('aria-expanded','true');
+        const list=document.createElement('div'); list.className='submenu-container'; wrap.append(list);
+        for (const [i,name] of originalNames.entries()) {
+            const row=document.createElement(variant==='gem'?'gem-menu-item':'button');
+            if (variant==='gem') row.style.display='contents';
+            else row.setAttribute('data-test-id','thinking-level-option');
+            row.classList.toggle('selected', name===level);
+            if (disabledMiddle && i===1) row.setAttribute('aria-disabled','true');
+            const text=document.createElement('span'); text.className=variant==='gem'?'label':'thinking-level-option-title';
+            text.textContent=name; row.append(text); row.onclick=()=>setLevel(name);
+            if(name===excludedLevel || (skipHigh && name==='高')) continue;
+            if(rowLag && i>0) setTimeout(()=>{if(list.isConnected)list.append(row);},rowLag);
+            else list.append(row);
+        }
+    };
+}
+trigger.onclick=openMenu;
+</script>
+<script src="../gemini-thinking-slider.user.js"></script>
+<script>
+
+const report=s=>{results.textContent+=s+'\n';};
+const assert=(v,msg)=>{if(!v)throw Error(msg);report('PASS '+msg);};
+const root=()=>document.querySelector('#gemini-model-slider').shadowRoot;
+const ui=s=>root().querySelector(s);
+const caption=()=>ui('.entry').textContent;
+const levelLabels=()=>ui('.labels').textContent;
+const control=name=>[...root().querySelectorAll('.model')].find(button=>button.dataset.name===name || name==='Auto' && button.dataset.name==='自动');
+const levelButton=name=>[...root().querySelectorAll('.labels button')].find(button=>button.dataset.name===name);
+async function until(probe){
+    for(let i=0;i<180;i++){if(probe())return;await wait(25);}
+    throw Error('Timeout: '+probe+' / '+JSON.stringify({writes,opens,sectionOpens,model,level,caption:caption(),panel:ui('.panel').matches(':popover-open'),value:ui('.rail').value,status:ui('.status').textContent,pointerTrace}));
+}
+let expectOpen=false, firstPanel, firstSlider, frames=0, lostFrames=0, leakedFrames=0;
+function sample(){
+    if(expectOpen){
+        frames++;
+        if(!firstPanel.matches(':popover-open') || firstPanel!==ui('.panel') || firstSlider!==ui('.rail')) lostFrames++;
+        if([...document.querySelectorAll('.cdk-overlay-pane')].some(el=>el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) leakedFrames++;
+    }
+    requestAnimationFrame(sample);
+}
+async function show(){
+    ui('.entry').click();expectOpen=true;
+    await until(()=>levelLabels().length>0 && !document.documentElement.hasAttribute('data-gts-reading') && !ui('.rail').disabled);
+}
+async function idle(){
+    await wait(80);
+    await until(()=>!document.documentElement.hasAttribute('data-gts-reading'));
+}
+async function run(){
+    firstPanel=ui('.panel');firstSlider=ui('.rail');requestAnimationFrame(sample);
+    assert(opens===0 && caption()==='Neon · 中','one native-derived entry, no menu opening during page load');
+    if(location.search.includes('pointer')) {
+        document.body.dataset.entryReady='true';
+        await until(()=>firstPanel.matches(':popover-open'));expectOpen=true;
+        await until(()=>levelLabels()==='低中高' && !document.documentElement.hasAttribute('data-gts-reading'));
+    } else await show();
+    assert(levelLabels()==='低中高' && control('Carbon').disabled,'current levels and locked models');
+    assert(!firstPanel.closest('.cdk-overlay-pane') && !document.querySelector('.cdk-overlay-pane'),'visible dialog is independent of detached native menu');
+    if(location.search.includes('pointer')){
+        for(const type of ['pointerdown','pointerup','pointercancel','change','lostpointercapture'])document.addEventListener(type,e=>pointerTrace.push([type,e.composedPath()[0]?.className,e.clientX,firstSlider.value]),true);
+        firstSlider.addEventListener('pointermove',e=>{if(e.isTrusted && e.buttons===1) document.body.dataset.trustedDrag='true';});
+        document.body.dataset.pointerReady='true';
+        await until(()=>document.body.dataset.pointerDone==='true');
+        await until(()=>level==='高');
+        assert(document.body.dataset.trustedDrag==='true' && writes===1 && caption()==='Neon · 高','trusted pointer drag committed exactly once');
+        document.body.dataset.labelReady='true';
+        await until(()=>document.body.dataset.labelDone==='true' && level==='低');
+        assert(firstPanel.matches(':popover-open') && writes===2,'trusted level click, immediate close and reopen, one acknowledged write');
+    } else {
+        const n=opens;
+        for(const position of [50,240,420,670,889]){
+            firstSlider.value=position;firstSlider.dispatchEvent(new Event('input',{bubbles:true}));await wait(16);
+        }
+        assert(writes===0 && opens===n && firstSlider.value==='889' && caption()==='Neon · 高','continuous drag previews without native clicks or menu reads');
+        firstSlider.dispatchEvent(new Event('change',{bubbles:true}));
+        assert(caption()==='Neon · 高' && level==='中','release gives immediate feedback before native confirmation');
+        await until(()=>level==='高'); assert(writes===1,'one native write on release');
+    }
+    await idle();
+    closeLag=460;
+    levelButton('高').click();await until(()=>level==='高');
+    levelButton('低').click();await until(()=>level==='低');
+    levelButton('中').click();await until(()=>level==='中');
+    await wait(520);
+    assert(ui('.panel')===firstPanel && firstPanel.matches(':popover-open') && firstSlider===ui('.rail'),'successive choices preserve the very same panel and slider');
+    closeLag=0;
+    control('Hydrogen').click();
+    await until(()=>level==='低' && caption()==='Hydrogen · 低' && !firstSlider.disabled);
+    assert(firstPanel.matches(':popover-open'),'switching model keeps panel open and reads its levels');
+    await idle();
+    const initialWrites=writes;
+    levelButton('高').click(); expectOpen=false;ui('.entry').click();
+    await wait(460);
+    const closeCommits=level==='高' && writes===initialWrites+1 && !firstPanel.matches(':popover-open');
+    await show();
+    rowLag=330;
+    levelButton('中').click(); await wait(850);
+    const partialCommits=level==='中' && !ui('.status').textContent.includes('不可用');
+    rowLag=0;
+    assert(closeCommits && partialCommits, 'immediate close commits once: '+closeCommits+'; delayed target commits: '+partialCommits);
+    titleLag=1100;
+    levelButton('低').click(); await until(()=>level==='低'); await wait(400);
+    expectOpen=false;ui('.entry').click(); await show();await idle();
+    assert(trigger.querySelector('.level').textContent==='中' && caption()==='Hydrogen · 低' && ui('output').textContent==='低','native menu check takes precedence while Gemini caption is delayed on reopen');
+    await until(()=>trigger.querySelector('.level').textContent==='低');titleLag=0;
+    accepts=false;levelButton('高').click();
+    await until(()=>ui('.status').textContent.includes('未确认') && caption()==='Hydrogen · 低');
+    assert(firstPanel.matches(':popover-open') && levelLabels()==='低中高','rejected change rolls back without dismissing panel');
+    accepts=true;levelButton('高').click();levelButton('中').click();
+    await until(()=>level==='中' && caption()==='Hydrogen · 中');await idle();
+    assert(level==='中','latest choice wins across overlapping native acknowledgements');
+    control('Auto').click();await until(()=>caption()==='Auto' && ui('.levels').hidden);
+    assert(!!control('Neon') && firstPanel.matches(':popover-open'),'Auto retains model list without fabricated levels');
+    variant='gem';disabledMiddle=true;control('Neon').click();
+    await until(()=>caption()==='Neon · 低' && levelLabels()==='低高' && !firstSlider.disabled);await idle();
+    firstSlider.dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}));
+    await until(()=>level==='高');assert(levelLabels()==='低高','keyboard and legacy display-contents rows');
+    expectOpen=false;document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    assert(!firstPanel.matches(':popover-open'),'Escape dismisses deliberately');
+    await idle();variant='switch';level='标准';showTitle();await show();
+    await until(()=>levelLabels()==='标准扩展思考');
+    levelButton('扩展思考').click();await until(()=>level==='扩展思考');
+    assert(firstPanel.matches(':popover-open'),'native binary toggle preserves panel');
+    expectOpen=false;document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+    assert(!firstPanel.matches(':popover-open'),'outside click dismisses deliberately');
+    await idle();variant='flyout';level='中';showTitle();await show();await until(()=>levelLabels()==='低中高');
+    levelButton('高').click();await until(()=>level==='高');await idle();
+    assert(levelLabels()==='低中高' && firstPanel.matches(':popover-open'),'hover-only native flyout serviced without exposing it');
+    variant='list';
+    levelButton('低').click(); await until(()=>level==='低'); await idle();
+    let mark=writes;
+    omitNextHigh=true;
+    levelButton('高').click(); await until(()=>level==='高'); await idle();
+    assert(writes===mark+1 && !ui('.status').textContent,'missing on the first lookup retries discovery but never repeats the write');
+    mark=writes;
+    disabledMiddle=true;levelButton('中').click();
+    await until(()=>ui('.status').textContent.includes('已禁用'));
+    assert(writes===mark && !levelButton('中'),'only an explicitly disabled level reports a lock');
+    excludedLevel='低';levelButton('低').click();
+    await until(()=>ui('.status').textContent.includes('没有列出'));
+    assert(writes===mark && !ui('.status').textContent.includes('禁用'),'absent native level is distinct from a disabled one, with no write');
+    expectOpen=false;ui('.entry').click();
+    assert(!firstPanel.matches(':popover-open'),'entry can dismiss the panel');
+    assert(frames>20 && lostFrames===0 && leakedFrames===0,'all '+frames+' sampled frames retained the panel, with zero visible native-menu frames');
+    report('ALL TESTS PASSED');document.title='PASS Gemini slider';
+}
+if(!location.search.includes('manual')){
+    run().catch(e=>{report('FAIL '+e.message);document.title='FAIL Gemini slider';}).finally(()=>{
+        if(location.search.includes('report')) fetch('/result',{method:'POST',body:results.textContent});
+    });
+}
+</script></html>
