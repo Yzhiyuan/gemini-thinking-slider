@@ -8,7 +8,7 @@
  .cdk-overlay-pane { background: white; border: 1px solid #ddd; border-radius: 12px; padding: 12px; width: 265px; }
  gem-menu-item { display:block } pre { white-space:pre-wrap; }
 </style>
-<div class="model-picker-container"><button class="mat-mdc-tooltip-trigger">使用 Carbon</button><button data-test-id="bard-mode-menu-button" aria-expanded="false"><span class="model">Neon</span> <span class="level">中</span><span class="dropdown-icon">expand_more</span></button></div>
+<div class="model-picker-container"><button class="mat-mdc-tooltip-trigger" aria-label="语音输入">mic</button><button class="mat-mdc-tooltip-trigger">使用 Carbon</button><button data-test-id="bard-mode-menu-button" aria-expanded="false"><span class="model">Neon</span> <span class="level">中</span><span class="dropdown-icon">expand_more</span></button></div>
 <pre id="results" aria-live="polite"></pre>
 <script>
 const trigger = document.querySelector('[data-test-id="bard-mode-menu-button"]');
@@ -21,6 +21,33 @@ let rowLag=0, titleLag=0, excludedLevel='', omitNextHigh=false;
 let carbonLocked=true, carbonLevels=false, actionOnly=false, carbonActionClicks=0;
 let confirmCarbon=false, headerLag=0;
 const pointerTrace=[];
+// Observe whether a cue reaches the playback API with audible output, without
+// sending sound to the test machine. Use the same player for successive cues.
+const cue=new Audio(), player=new Audio(), video=document.createElement('video');
+player.controls=true;
+const soundLog=[];
+const mediaPlay=HTMLMediaElement.prototype.play=function () {
+    soundLog.push({source:this,audible:!this.muted && this.volume>0});
+    queueMicrotask(()=>this.dispatchEvent(new Event('ended')));
+    return Promise.resolve();
+};
+const audioContext=new AudioContext();
+const shortBuffer=audioContext.createBuffer(1,2205,44100);
+const longBuffer=audioContext.createBuffer(1,44100*5,44100);
+const bufferStart=AudioBufferSourceNode.prototype.start=function (when,offset,duration) {
+    soundLog.push({source:this.buffer,audible:duration!==0});
+};
+function playBuffer(buffer) {
+    const source=audioContext.createBufferSource();
+    source.buffer=buffer;source.start();
+}
+let simulateCues=false;
+function menuSound() {
+    if(!simulateCues)return;
+    cue.play();
+    player.play();video.play();playBuffer(longBuffer);
+    setTimeout(()=>playBuffer(shortBuffer),45);
+}
 function showTitle() {
     trigger.querySelector('.model').textContent=model;
     trigger.querySelector('.level').textContent=level;
@@ -32,6 +59,7 @@ function closeMenu() {
     trigger.setAttribute('aria-expanded','false');
 }
 function setLevel(name) {
+    menuSound();
     writes++; closeMenu();
     if (accepts) setTimeout(()=>{
         level=name;
@@ -39,6 +67,7 @@ function setLevel(name) {
     },180);
 }
 function openMenu() {
+    menuSound();
     if (trigger.getAttribute('aria-expanded')==='true') { closeMenu(); return; }
     opens++; trigger.setAttribute('aria-expanded','true');
     const menu=document.createElement('section'); menu.className='cdk-overlay-pane'; document.body.append(menu);
@@ -60,6 +89,7 @@ function openMenu() {
         }
         modelButton.className='model-option'; modelButton.disabled=name==='Carbon' && carbonLocked;
         modelButton.onclick=()=>{
+            menuSound();
             closeMenu();
             const commit=()=>{model=name; level=name==='Auto' || (name==='Carbon' && !carbonLevels)?'':'低'; showTitle();};
             if (name!=='Carbon' || !confirmCarbon) {commit();return;}
@@ -103,6 +133,7 @@ function openMenu() {
     button.setAttribute('aria-expanded','false'); button.textContent='思考级别 '+level; wrap.append(button);
     if (headerLag) {button.remove();setTimeout(()=>{if(wrap.isConnected)wrap.append(button);},headerLag);}
     button.onclick=()=>{
+        menuSound();
         sectionOpens++; button.setAttribute('aria-expanded','true');
         const list=document.createElement('div'); list.className='submenu-container'; wrap.append(list);
         for (const [i,name] of originalNames.entries()) {
@@ -290,8 +321,31 @@ async function run(){
     ui('.entry').click();expectOpen=true;
     await until(()=>levelLabels()==='低中高' && !firstSlider.disabled);
     assert(carbonActionClicks===1 && !!control('Neon'),'late levels without a caption are discovered after the quick model read');
+    await idle();headerLag=0;simulateCues=true;
+    control('Neon').click();await until(()=>model==='Neon' && !firstSlider.disabled);
+    levelButton('中').click();await until(()=>level==='中');await idle();
+    simulateCues=false;
+    const cues=soundLog.filter(e=>e.source===cue || e.source===shortBuffer);
+    assert(cues.length>4 && !cues.some(e=>e.audible),'native model, level and menu cues stay silent, including delayed buffer starts');
+    const normal=soundLog.filter(e=>[player,video,longBuffer].includes(e.source));
+    assert(normal.length>4 && normal.every(e=>e.audible),'explicit audio controls, video and long audio remain audible');
+    await wait(550);
+    assert(!cue.muted && cue.play===mediaPlay && AudioBufferSourceNode.prototype.start===bufferStart,
+        'temporary media guards are released after switching');
+    cue.play();playBuffer(shortBuffer);
+    assert(soundLog.slice(-2).every(e=>e.audible),'normal short sounds work outside picker actions');
     expectOpen=false;ui('.entry').click();
     assert(!firstPanel.matches(':popover-open'),'entry can dismiss the panel');
+    const microphone=document.querySelector('[aria-label="语音输入"]');
+    let microphoneClicks=0;
+    microphone.onclick=()=>microphoneClicks++;
+    const legacy=trigger.cloneNode(true);
+    for(const attr of ['data-test-id','data-gts-origin','tabindex'])legacy.removeAttribute(attr);
+    legacy.className='input-area-switch';
+    trigger.replaceWith(legacy);
+    await until(()=>legacy.hasAttribute('data-gts-origin'));
+    assert(!microphone.hasAttribute('data-gts-origin') && microphoneClicks===0,
+        'legacy picker ignores an adjacent voice input button after a re-render');
     assert(frames>20 && lostFrames===0 && leakedFrames===0,'all '+frames+' sampled frames retained the panel, with zero visible native-menu frames');
     report('ALL TESTS PASSED');document.title='PASS Gemini slider';
 }

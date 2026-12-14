@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 思考等级滑杆
 // @namespace    local.gemini.thinking-slider
-// @version      2.2.3
+// @version      2.2.4
 // @description  从同一个入口选择 Gemini 模型和思考等级。
 // @match        https://gemini.google.com/*
 // @run-at       document-idle
@@ -19,6 +19,7 @@
 
     const pickerSelector = 'button[data-test-id="bard-mode-menu-button"]';
     const legacyPickerSelector = '.model-picker-container button:is(.input-area-switch,[aria-haspopup],.mat-mdc-tooltip-trigger,.lm-enabled)';
+    const voiceControl = /(?:\b(?:mic|microphone|voice|listen|dictation|read aloud|volume_up|keyboard_voice|graphic_eq)\b|语音|語音|麦克风|麥克風|朗读|朗讀|听写|聽寫)/i;
     const menuSelector = '.cdk-overlay-pane, .cdk-overlay-popover, .mat-mdc-menu-panel, [role="menu"], [role="listbox"], [popover]:popover-open, gem-menu, .submenu-container, thinking-level-picker, [data-test-id="thinking-level-container"], .embedded-thinking-level-container';
     const optionSelector = '[data-test-id="thinking-level-option"], .thinking-level-option';
     const switchSelector = '[data-test-id="thinking-level-toggle"]';
@@ -141,6 +142,94 @@
     let generation = 0, nativeBusy = false, nativeFallback = false, gesture = null;
     const retired = new Set();
     const nativeDismissKeys = new WeakSet();
+
+    // Hidden native picker clicks may play the same UI cues as visible clicks.
+    // Cover just the dispatch and its short async tail, never the menu's full
+    // discovery timeout. Restore any pre-existing page wrappers exactly.
+    const maxCueSeconds=2;
+    const restoreAudioMethods=[];
+    let quietTimer=0, dispatchingPicker=false;
+    function endQuietPeriod() {
+        clearTimeout(quietTimer);
+        for (const restore of restoreAudioMethods) restore();
+        restoreAudioMethods.length=0;
+    }
+    function wrapDuringPicker(prototype, method, wrap) {
+        if (!prototype || typeof prototype[method]!=='function') return;
+        const own=Object.getOwnPropertyDescriptor(prototype,method);
+        if (own ? !own.configurable : !Object.isExtensible(prototype)) return;
+        const wrapped=wrap(prototype[method]);
+        Object.defineProperty(prototype,method,{configurable:true,writable:true,value:wrapped});
+        restoreAudioMethods.push(()=>{
+            if(prototype[method]!==wrapped || !Object.getOwnPropertyDescriptor(prototype,method)?.configurable) return;
+            if(own) Object.defineProperty(prototype,method,own);
+            else delete prototype[method];
+        });
+    }
+    function quietAudioPlay(play) {
+        return function (...args) {
+            // Let active playback, player controls and live streams pass through.
+            if (!this.paused || this.muted || this.controls || this.loop || this.srcObject ||
+                this.duration>maxCueSeconds) return play.apply(this,args);
+            const events=new AbortController();
+            const restore=()=>{
+                if(events.signal.aborted) return;
+                events.abort();
+                this.muted=false;
+            };
+            for (const name of ['ended','pause','error','emptied','abort']) {
+                this.addEventListener(name,restore,{signal:events.signal});
+            }
+            // A newly created Audio object often has no duration until loaded.
+            this.addEventListener('durationchange',()=>{
+                if(this.duration>maxCueSeconds) restore();
+            },{signal:events.signal});
+            this.muted=true;
+            try {
+                const result=play.apply(this,args);
+                result?.catch(restore);
+                return result;
+            } catch(error) {
+                restore();
+                throw error;
+            }
+        };
+    }
+    function pickerAction(dispatch) {
+        clearTimeout(quietTimer);
+        if (!restoreAudioMethods.length) {
+            wrapDuringPicker(window.HTMLAudioElement?.prototype,'play',quietAudioPlay);
+            wrapDuringPicker(window.AudioBufferSourceNode?.prototype,'start',start=>function (...args) {
+                if (!this.loop && this.buffer?.duration<=maxCueSeconds && this.context instanceof AudioContext) {
+                    // Keep the source's normal one-shot lifecycle and ended event.
+                    return start.call(this,args[0],args[1],0);
+                }
+                return start.apply(this,args);
+            });
+            // Oscillators have no duration metadata. Only silence a tone started
+            // directly by the synthetic handler, never an unrelated later one.
+            wrapDuringPicker(window.OscillatorNode?.prototype,'start',start=>function (...args) {
+                if (dispatchingPicker && this.context instanceof AudioContext) this.disconnect();
+                return start.apply(this,args);
+            });
+        }
+        quietTimer=setTimeout(endQuietPeriod,250);
+        dispatchingPicker=true;
+        try { dispatch(); } finally { dispatchingPicker=false; }
+    }
+    function leavePicker(event) {
+        if (event.isTrusted && restoreAudioMethods.length && !event.composedPath().includes(host)) endQuietPeriod();
+    }
+    window.addEventListener('pointerdown',leavePicker,true);
+    window.addEventListener('keydown',leavePicker,true);
+    window.addEventListener('pagehide',endQuietPeriod);
+
+    function isVoiceControl(button) {
+        const icon=button.querySelector('mat-icon,gem-icon,[data-mat-icon-name],.google-symbols');
+        return [button.getAttribute('aria-label'),button.title,button.getAttribute('data-test-id'),
+            icon?.textContent,icon?.getAttribute('data-mat-icon-name'),icon?.getAttribute('fonticonname')]
+            .some(text=>text && voiceControl.test(text));
+    }
     function canPaint(el) {
         if(!el.isConnected)return false;
         const css=getComputedStyle(el);
@@ -311,7 +400,7 @@
     async function nativeMenu(signal, kind, visit, wanted='', confirmed=null) {
         signal.throwIfAborted();
         const origin=trigger;
-        if (!origin?.isConnected) throw Error('请重新打开模型选择器。');
+        if (!origin?.isConnected || isVoiceControl(origin)) throw Error('请重新打开模型选择器。');
         releaseClosedLayers();
         const wasOpen=origin.getAttribute('aria-expanded')==='true' || origin.matches('.pressed') || !!origin.querySelector('.dropdown-icon.open');
         const initial=[...document.querySelectorAll(layerSelector)].filter(canPaint);
@@ -354,7 +443,7 @@
         let collected=[], section=null, clicked=false, sectionTime=0, triedHover=false;
         let signature='', stableSince=0;
         try {
-            if (!wasOpen) origin.click();
+            if (!wasOpen) pickerAction(()=>origin.click());
             const snapshot=await until(()=>{
                 const now=performance.now();
                 if(!lastData || now-readAt>=160){lastData=read();readAt=now;}
@@ -382,13 +471,15 @@
                     section=data.header;
                     sectionTime=performance.now(); triedHover=false;
                     if (section.getAttribute('aria-expanded')!=='true') {
-                        section.click();
+                        pickerAction(()=>section.click());
                     }
                 } else if (section && !triedHover && !section.matches(sectionSelector) &&
                     !data.levels.length && performance.now()-sectionTime>100) {
                     triedHover=true;
-                    section.dispatchEvent(new MouseEvent('mouseenter'));
-                    section.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+                    pickerAction(()=>{
+                        section.dispatchEvent(new MouseEvent('mouseenter'));
+                        section.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+                    });
                 } else if (collected.length && !section && /^(auto|自动|自動)$/i.test(nativeState().model)) return {...data,models:collected};
                 return null;
             },signal,kind==='confirm' ? 260 : kind==='confirm-late' ? 890 : 1600);
@@ -398,7 +489,11 @@
                 if(data.modelAction && cache.models.length) return;
                 throw Error('当前页面的模型菜单未能读取。');
             }
-            return visit(data, action=>{clicked=true; action.click();});
+            return visit(data, action=>{
+                if (isVoiceControl(action)) throw Error('无法识别当前选项，请重新打开模型菜单。');
+                clicked=true;
+                pickerAction(()=>action.click());
+            });
         } finally {
             observer.disconnect();
             // Let Angular settle the click before deciding whether to dismiss it.
@@ -427,13 +522,13 @@
             const hasMenu=current.some(el=>el.matches(menuSelector) && el.querySelector(legacySelector));
             const backdrop=current.find(el=>el.matches('.cdk-overlay-backdrop') && !el.classList.contains('cdk-overlay-backdrop-noop'));
             if(!handoff && origin.isConnected && (expanded==='true' || (expanded!== 'false' && hasMenu))) {
-                if(backdrop) backdrop.click();
-                else if(!clicked) origin.click();
+                if(backdrop) pickerAction(()=>backdrop.click());
+                else if(!clicked && !isVoiceControl(origin)) pickerAction(()=>origin.click());
                 else {
                     const target=current.find(el=>el.matches('gem-menu,[role="menu"],.mat-mdc-menu-panel')) || current[0];
                     if(target) {
                         const escape=new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true});
-                        nativeDismissKeys.add(escape); target.dispatchEvent(escape);
+                        nativeDismissKeys.add(escape); pickerAction(()=>target.dispatchEvent(escape));
                     }
                 }
             }
@@ -684,7 +779,8 @@
         while(active || intent || nativeBusy) await sleep(20);
         for(const node of document.querySelectorAll('[data-gts-native-layer]'))node.removeAttribute('data-gts-native-layer');
         retired.clear();
-        nativeFallback=false; trigger?.click();
+        nativeFallback=false;
+        if(trigger && !isVoiceControl(trigger)) trigger.click();
     };
     document.addEventListener('pointerdown',e=>{
         if(isOpen() && !e.composedPath().includes(host)) dismiss();
@@ -699,8 +795,10 @@
         anchorFrame=0;
         const next=trigger?.isConnected && live(trigger.parentElement) ? trigger :
             [...document.querySelectorAll(pickerSelector)].find(live) ||
-            [...document.querySelectorAll(legacyPickerSelector)].find(el=>live(el) &&
-                !modelActionTitle.test(el.getAttribute('aria-label') || textWithoutIcons(el)));
+            [...document.querySelectorAll(legacyPickerSelector)].find(el=>live(el) && !isVoiceControl(el) &&
+                !modelActionTitle.test(el.getAttribute('aria-label') || textWithoutIcons(el)) &&
+                (el.matches('.input-area-switch,[aria-haspopup="menu"],[aria-haspopup="listbox"]') ||
+                    knownModel.test(textWithoutIcons(el) || el.getAttribute('aria-label') || '')));
         if(next===trigger && route===location.href && host.isConnected)return;
         const previousRoute=route===location.href;
         const outstanding=previousRoute ? intent : null;
